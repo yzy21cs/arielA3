@@ -11,6 +11,7 @@ import numpy.typing as npt
 from mujoco import viewer
 from deap import base, creator, tools
 from functools import partial
+import copy
 
 # Local libraries
 from ariel import console
@@ -41,6 +42,7 @@ type ViewerTypes = Literal["launcher", "video", "simple", "no_control", "frame"]
 # --- RANDOM GENERATOR SETUP --- #
 SEED = 42
 RNG = np.random.default_rng(SEED)
+np.random.seed(SEED)
 
 # --- DATA SETUP ---
 SCRIPT_NAME = __file__.split("/")[-1][:-3]
@@ -49,9 +51,16 @@ DATA = CWD / "__data__" / SCRIPT_NAME
 DATA.mkdir(exist_ok=True)
 
 # Global variables
-SPAWN_POS = [-0.8, 0, 10]
+SPAWN_POS = [-0.8, 0, 2]
 NUM_OF_MODULES = 30
 TARGET_POSITION = [5, 0, 0.5]
+
+INPUT_MAX = 0
+OUTPUT_MAX = 0
+BODY_GENOTYPE_SIZE = 64 * 3
+CTRL_GENO_SIZE = 425 # added some bias and safety 
+GENOTYPE_SIZE = BODY_GENOTYPE_SIZE + CTRL_GENO_SIZE
+
 
 
 def fitness_function(history: list[float]) -> float:
@@ -130,33 +139,100 @@ def show_xpos_history(history: list[float]) -> None:
     # Show results
     plt.show()
 
+# def make_nn_controller(weights):
+#     def nn_controller(
+#         model: mj.MjModel,
+#         data: mj.MjData,
+#     ) -> npt.NDArray[np.float64]:
+#         # Simple 3-layer neural network
 
-def nn_controller(
-    model: mj.MjModel,
-    data: mj.MjData,
-) -> npt.NDArray[np.float64]:
-    # Simple 3-layer neural network
-    input_size = len(data.qpos)
-    hidden_size = 8
-    output_size = model.nu
+#         global INPUT_MAX, OUTPUT_MAX
 
-    # Initialize the networks weights randomly
-    # Normally, you would use the genes of an individual as the weights,
-    # Here we set them randomly for simplicity.
-    w1 = RNG.normal(loc=0.0138, scale=0.5, size=(input_size, hidden_size))
-    w2 = RNG.normal(loc=0.0138, scale=0.5, size=(hidden_size, hidden_size))
-    w3 = RNG.normal(loc=0.0138, scale=0.5, size=(hidden_size, output_size))
+#         input_size = len(data.qpos)
+#         hidden_size = 8
+#         output_size = model.nu
+        
+#         if input_size > INPUT_MAX:
+#             INPUT_MAX = input_size
 
-    # Get inputs, in this case the positions of the actuator motors (hinges)
-    inputs = data.qpos
+#             print("new max input:", INPUT_MAX)
 
-    # Run the inputs through the lays of the network.
-    layer1 = np.tanh(np.dot(inputs, w1))
-    layer2 = np.tanh(np.dot(layer1, w2))
-    outputs = np.tanh(np.dot(layer2, w3))
+#         if output_size > OUTPUT_MAX:
+#             OUTPUT_MAX = output_size
+#             print("new max output:", OUTPUT_MAX)
 
-    # Scale the outputs
-    return outputs * np.pi
+#         # Unpack weights
+#         offset = 0
+#         w1_size = input_size * hidden_size
+#         w2_size = hidden_size * hidden_size
+#         w3_size = hidden_size * output_size
+
+#         w1 = weights[offset : offset + w1_size].reshape(input_size, hidden_size)
+#         offset += w1_size
+#         w2 = weights[offset : offset + w2_size].reshape(hidden_size, hidden_size)
+#         offset += w2_size
+#         w3 = weights[offset : offset + w3_size].reshape(hidden_size, output_size)
+
+        
+#         # Get inputs, in this case the positions of the actuator motors (hinges)
+#         inputs = data.qpos
+
+#         # Run the inputs through the lays of the network.
+#         layer1 = np.tanh(np.dot(inputs, w1))
+#         layer2 = np.tanh(np.dot(layer1, w2))
+#         outputs = np.tanh(np.dot(layer2, w3))
+
+#         # Scale the outputs
+#         return outputs * np.pi
+#     return nn_controller
+
+def make_nn_controller(weights):
+    def nn_controller(model: mj.MjModel, data: mj.MjData) -> npt.NDArray[np.float64]:
+        global INPUT_MAX, OUTPUT_MAX
+
+        input_size = len(data.qpos)
+        hidden_size = 8
+        output_size = model.nu
+
+        if input_size > INPUT_MAX:
+            INPUT_MAX = input_size
+            print("new max input:", INPUT_MAX)
+        if output_size > OUTPUT_MAX:
+            OUTPUT_MAX = output_size
+            print("new max output:", OUTPUT_MAX)
+
+        # required sizes
+        w1_size = input_size * hidden_size
+        w2_size = hidden_size * hidden_size
+        w3_size = hidden_size * output_size
+        total_needed = w1_size + w2_size + w3_size
+
+        # make sure we have exactly total_needed elements:
+        # - if weights shorter, np.resize repeats elements until it's long enough
+        # - if weights longer, np.resize truncates the extra elements
+        w_flat = np.resize(weights, total_needed).astype(np.float64)
+
+        # Optional: small scaling to ensure weights aren't tiny (tweakable)
+        # w_flat = w_flat * 1.0
+
+        # slice into matrices
+        offset = 0
+        w1 = w_flat[offset : offset + w1_size].reshape(input_size, hidden_size)
+        offset += w1_size
+        w2 = w_flat[offset : offset + w2_size].reshape(hidden_size, hidden_size)
+        offset += w2_size
+        w3 = w_flat[offset : offset + w3_size].reshape(hidden_size, output_size)
+
+        # controller forward
+        inputs = data.qpos
+        layer1 = np.tanh(np.dot(inputs, w1))
+        layer2 = np.tanh(np.dot(layer1, w2))
+        outputs = np.tanh(np.dot(layer2, w3))
+
+        #scale the outputs
+        return outputs * np.pi
+
+    return nn_controller
 
 
 def experiment(
@@ -240,10 +316,14 @@ def experiment(
     # ==================================================================== #
 
 def evaluate_fn(individual):
-    type_p_genes = np.array(individual[0:64], dtype=np.float32)
-    conn_p_genes = np.array(individual[64:128], dtype=np.float32)
-    rot_p_genes  = np.array(individual[128:192], dtype=np.float32)
+    # get body genes
+    body_genes = np.array(individual[:192], dtype=np.float32)
+    type_p_genes = body_genes[0:64]
+    conn_p_genes = body_genes[64:128]
+    rot_p_genes  = body_genes[128:192]
 
+    # get controller genes
+    ctrl_genes = np.array(individual[192:], dtype=np.float32)
     genotype = [
         type_p_genes,
         conn_p_genes,
@@ -271,8 +351,7 @@ def evaluate_fn(individual):
     )
 
     ctrl = Controller(
-        controller_callback_function=nn_controller,
-        # controller_callback_function=random_move,
+        controller_callback_function=make_nn_controller(ctrl_genes),
         tracker=tracker,
     )
 
@@ -281,9 +360,23 @@ def evaluate_fn(individual):
     fitness = fitness_function(tracker.history["xpos"][0])
     return (fitness,)
 
+def sanitize_individual(ind):
+    body_genes_len = 192  # your body genes
+    # Clamp body genes between 0 and 1
+    ind[:body_genes_len] = np.clip(ind[:body_genes_len], 0, 1)
+    # Controller genes are left untouched (can be any float)
+    return ind
 
-def setup_deap(genotype_size):
-    num_params = genotype_size * 3 
+# def reflect_bounds(ind, lower=-1, upper=1):
+#     for i, x in enumerate(ind):
+#         if x < lower:
+#             ind[i] = lower + (lower - x)
+#         elif x > upper:
+#             ind[i] = upper - (x - upper)
+#     return ind
+
+def setup_deap():
+    num_params = GENOTYPE_SIZE 
 
     # Define fitness (maximize distance)
     creator.create("FitnessMax", base.Fitness, weights=(1.0,))
@@ -291,21 +384,27 @@ def setup_deap(genotype_size):
 
     toolbox = base.Toolbox()
 
-    # Initialize individuals: A ~ U(0,1), w ~ U(0,5), phi ~ U(-pi,pi)
-    toolbox.register("attr_param", RNG.random)
-    toolbox.register("individual", tools.initRepeat, creator.Individual, toolbox.attr_param, n=num_params)
+    # Initialize body genes in [0,1] and controller genes in [-5,5]
+    def init_individual():
+        body_genes = [RNG.random() for _ in range(192)]
+        ctrl_genes = [RNG.uniform(-5, 5) for _ in range(num_params - 192)]
+        return creator.Individual(body_genes + ctrl_genes)
+    
+    #toolbox.register("individual", tools.initRepeat, creator.Individual, toolbox.attr_param, n=num_params)
+    toolbox.register("individual", init_individual)
     toolbox.register("population", tools.initRepeat, list, toolbox.individual)
 
     # Operators
-    toolbox.register("mate", tools.cxTwoPoint)
-    toolbox.register("mutate", tools.mutGaussian, mu=0, sigma=0.4, indpb=0.1)
-    toolbox.register("select", tools.selTournament, tournsize=3)
+    toolbox.register("mate", tools.cxBlend, alpha = 0.5)
+    toolbox.register("mutate", tools.mutPolynomialBounded, eta = 5, low=[0]*192 + [-5]*(num_params-192),
+        up=[1]*192 + [5]*(num_params-192), indpb = 0.3)
+    toolbox.register("select", tools.selTournament, tournsize=5)
     toolbox.register("evaluate", partial(evaluate_fn))
 
     return toolbox
 
-def run_evo(genotype_size, pop_size = 20, ngen = 10):
-    toolbox = setup_deap(genotype_size)
+def run_evo(pop_size = 20, ngen = 10):
+    toolbox = setup_deap()
     population = toolbox.population(n=pop_size)
 
     # Evaluate initial population
@@ -314,20 +413,24 @@ def run_evo(genotype_size, pop_size = 20, ngen = 10):
 
     for gen in range(ngen):
         print(f"Generation {gen}:")
+        print(INPUT_MAX)
+        print(OUTPUT_MAX)
 
-        # Selection + cloning
-        offspring = toolbox.select(population, len(population))
-        offspring = list(map(toolbox.clone, offspring))
+        parents = toolbox.select(population, len(population))
+        parents = list(map(toolbox.clone, parents))
 
+        # Apply crossover + mutation to generate offspring
+        offspring = []
         # Apply crossover + mutation
-        for c1, c2 in zip(offspring[::2], offspring[1::2]):
+        for c1, c2 in zip(parents[::2], parents[1::2]):
             if RNG.random() < 0.7:  # crossover prob
                 toolbox.mate(c1, c2)
                 del c1.fitness.values, c2.fitness.values
-
+            offspring.extend([c1, c2])
         for mut in offspring:
             if RNG.random() < 0.3:  # mutation prob
                 toolbox.mutate(mut)
+                sanitize_individual(mut)
                 del mut.fitness.values
 
         # Re-evaluate invalid individuals
@@ -335,20 +438,45 @@ def run_evo(genotype_size, pop_size = 20, ngen = 10):
         for ind in invalid:
             ind.fitness.values = toolbox.evaluate(ind)
 
-        # Replace population
-        population[:] = offspring
+        # Combine parents and offspring
+        combined = population + offspring  # 2N individuals
+
+        # Tournament selection: pick N winners
+        population[:] = toolbox.select(combined, len(population))
+
 
         # Report best
         best = tools.selBest(population, 1)[0]
         print("Best fitness:", best.fitness.values[0])
 
-    return tools.selBest(population, 1)[0]
+
+    return copy.deepcopy(tools.selBest(population, 1)[0])
+
+def rebuild_robot_from_genotype(best):
+    body_genes = np.array(best[:192], dtype=np.float32)
+    ctrl_genes = np.array(best[192:], dtype=np.float32)
+
+    genotype = [
+        body_genes[0:64],
+        body_genes[64:128],
+        body_genes[128:192],
+    ]
+
+    nde = NeuralDevelopmentalEncoding(number_of_modules=NUM_OF_MODULES)
+    p_matrices = nde.forward(genotype)
+
+    hpd = HighProbabilityDecoder(NUM_OF_MODULES)
+    robot_graph = hpd.probability_matrices_to_graph(
+        p_matrices[0], p_matrices[1], p_matrices[2]
+    )
+
+    robot_spec = construct_mjspec_from_graph(robot_graph)
+    return robot_spec, ctrl_genes
 
 
 def main() -> None:
     """Entry point."""
     # ? ------------------------------------------------------------------ #
-    genotype_size = 64
     # type_p_genes = RNG.random(genotype_size).astype(np.float32)
     # conn_p_genes = RNG.random(genotype_size).astype(np.float32)
     # rot_p_genes = RNG.random(genotype_size).astype(np.float32)
@@ -399,10 +527,12 @@ def main() -> None:
     # )
 
     # Run evolution on this model
-    best = run_evo(genotype_size, ngen=0, pop_size=30)
-    type_p_genes_b = np.array(best[0:64], dtype=np.float32)
-    conn_p_genes_b = np.array(best[64:128], dtype=np.float32)
-    rot_p_genes_b  = np.array(best[128:192], dtype=np.float32)
+    best = run_evo(ngen=50, pop_size=50)
+
+    body_genes = np.array(best[:192], dtype=np.float32)
+    type_p_genes_b = body_genes[0:64]
+    conn_p_genes_b = body_genes[64:128]
+    rot_p_genes_b  = body_genes[128:192]
 
     genotype_b = [
         type_p_genes_b,
@@ -410,7 +540,7 @@ def main() -> None:
         rot_p_genes_b,
     ]
 
-    print(genotype_b)
+    ctrl_genes = np.array(best[192:], dtype=np.float32)
     
     nde = NeuralDevelopmentalEncoding(number_of_modules=NUM_OF_MODULES)
     p_matrices_b = nde.forward(genotype_b)
@@ -433,17 +563,35 @@ def main() -> None:
     )
     
     ctrl = Controller(
-        controller_callback_function=nn_controller,
-        # controller_callback_function=random_move,
+        controller_callback_function=make_nn_controller(ctrl_genes),
         tracker=tracker,
     )
+
+    # robot_spec, ctrl_genes = rebuild_robot_from_genotype(best)
+    # tracker = Tracker(mj.mjtObj.mjOBJ_GEOM, "core")
+    # ctrl = Controller(make_nn_controller(ctrl_genes), tracker)
+    # experiment(robot=robot_spec, controller=ctrl, mode="simple")
+    # fitness_simple = fitness_function(tracker.history["xpos"][0])
+    # print("Fitness (simple):", fitness_simple)
+
+    # # --- Run again in 'launcher' mode (visualization)
+    # robot_spec, ctrl_genes = rebuild_robot_from_genotype(best)
+    # tracker = Tracker(mj.mjtObj.mjOBJ_GEOM, "core")
+    # ctrl = Controller(make_nn_controller(ctrl_genes), tracker)
+    # experiment(robot=robot_spec, controller=ctrl, mode="launcher")
+
+    # experiment(robot=core, controller=ctrl, mode="simple")
+    # fitness_simple = fitness_function(tracker.history["xpos"][0])
+
     experiment(robot=core, controller=ctrl, mode="launcher")
 
 
     show_xpos_history(tracker.history["xpos"][0])
-    fitness = fitness_function(tracker.history["xpos"][0])
-    msg = f"Fitness of generated robot: {fitness}"
-    console.log(msg)
+    fitness_launcher = fitness_function(tracker.history["xpos"][0])
+
+    print("launcher:", fitness_launcher)
+    #msg = f"Fitness of generated robot: {fitness}"
+    #console.log(msg)
 
 
 if __name__ == "__main__":
