@@ -66,12 +66,40 @@ GENOTYPE_SIZE = BODY_GENOTYPE_SIZE + CTRL_GENO_SIZE
 def fitness_function(history: list[float]) -> float:
     xt, yt, zt = TARGET_POSITION
     xc, yc, zc = history[-1]
+    #x0, y0, z0 = history[0]
 
     # Minimize the distance --> maximize the negative distance
     cartesian_distance = np.sqrt(
         (xt - xc) ** 2 + (yt - yc) ** 2 + (zt - zc) ** 2,
     )
-    return -cartesian_distance
+    return  - cartesian_distance 
+
+# def fitness_function(history: list[float]) -> float:
+#     xt, yt, zt = TARGET_POSITION
+#     pos = np.array(history)  # shape (T,3)
+#     start = pos[0]
+#     end = pos[-1]
+
+#     # total displacement (sustained movement)
+#     displacements = np.linalg.norm(pos - start, axis=1)  # progressive distances
+#     max_disp = np.max(displacements)
+#     mean_disp = np.mean(displacements)
+
+#     # distance to target at end
+#     dist_to_target = np.linalg.norm(np.array([xt, yt, zt]) - end)
+
+#     # reward early motion: average of first N steps displacement
+#     N = min(5, len(displacements))
+#     early_motion = np.mean(displacements[:N])
+
+#     # Combine: reward sustained motion and early motion, penalize distance
+#     fitness = 1.5 * max_disp + 1.0 * mean_disp + 2.0 * early_motion - 0.7 * dist_to_target
+
+#     # threshold to remove statues
+#     if max_disp < 0.05:
+#         return -1e5
+
+#     return float(fitness)
 
 
 def show_xpos_history(history: list[float]) -> None:
@@ -139,52 +167,6 @@ def show_xpos_history(history: list[float]) -> None:
     # Show results
     plt.show()
 
-# def make_nn_controller(weights):
-#     def nn_controller(
-#         model: mj.MjModel,
-#         data: mj.MjData,
-#     ) -> npt.NDArray[np.float64]:
-#         # Simple 3-layer neural network
-
-#         global INPUT_MAX, OUTPUT_MAX
-
-#         input_size = len(data.qpos)
-#         hidden_size = 8
-#         output_size = model.nu
-        
-#         if input_size > INPUT_MAX:
-#             INPUT_MAX = input_size
-
-#             print("new max input:", INPUT_MAX)
-
-#         if output_size > OUTPUT_MAX:
-#             OUTPUT_MAX = output_size
-#             print("new max output:", OUTPUT_MAX)
-
-#         # Unpack weights
-#         offset = 0
-#         w1_size = input_size * hidden_size
-#         w2_size = hidden_size * hidden_size
-#         w3_size = hidden_size * output_size
-
-#         w1 = weights[offset : offset + w1_size].reshape(input_size, hidden_size)
-#         offset += w1_size
-#         w2 = weights[offset : offset + w2_size].reshape(hidden_size, hidden_size)
-#         offset += w2_size
-#         w3 = weights[offset : offset + w3_size].reshape(hidden_size, output_size)
-
-        
-#         # Get inputs, in this case the positions of the actuator motors (hinges)
-#         inputs = data.qpos
-
-#         # Run the inputs through the lays of the network.
-#         layer1 = np.tanh(np.dot(inputs, w1))
-#         layer2 = np.tanh(np.dot(layer1, w2))
-#         outputs = np.tanh(np.dot(layer2, w3))
-
-#         # Scale the outputs
-#         return outputs * np.pi
-#     return nn_controller
 
 def make_nn_controller(weights):
     def nn_controller(model: mj.MjModel, data: mj.MjData) -> npt.NDArray[np.float64]:
@@ -329,7 +311,7 @@ def evaluate_fn(individual):
         conn_p_genes,
         rot_p_genes,
     ]
-    
+
     nde = NeuralDevelopmentalEncoding(number_of_modules=NUM_OF_MODULES)
     p_matrices = nde.forward(genotype)
 
@@ -343,11 +325,9 @@ def evaluate_fn(individual):
 
     core = construct_mjspec_from_graph(robot_graph)
 
-    mujoco_type_to_find = mj.mjtObj.mjOBJ_GEOM
-    name_to_bind = "core"
     tracker = Tracker(
-        mujoco_obj_to_find=mujoco_type_to_find,
-        name_to_bind=name_to_bind,
+        mujoco_obj_to_find=mj.mjtObj.mjOBJ_GEOM,
+        name_to_bind="core",
     )
 
     ctrl = Controller(
@@ -355,10 +335,53 @@ def evaluate_fn(individual):
         tracker=tracker,
     )
 
+    try:
+        # Run simulation
+        experiment(robot=core, controller=ctrl, mode="simple")
 
-    experiment(robot=core, controller=ctrl, mode="simple")
-    fitness = fitness_function(tracker.history["xpos"][0])
-    return (fitness,)
+        hist = tracker.history.get("xpos", None)
+        if hist is None or len(hist) == 0:
+            return (-1e6,)
+
+        traj = np.array(hist[0])
+        if traj.ndim != 2 or traj.shape[1] < 3 or not np.isfinite(traj).all():
+            return (-1e6,)
+
+        # Motion gate: punish robots that barely move
+        start = traj[0]
+        end = traj[-1]
+        displacement = np.linalg.norm(end - start)
+        MIN_DISPLACEMENT = 0.05
+        if displacement < MIN_DISPLACEMENT:
+            return (-1e6,)
+
+        # **Use your existing fitness function**
+        fitness = fitness_function(traj)
+
+        # Safety clamp
+        if not np.isfinite(fitness) or abs(fitness) > 1e3:
+            return (-1e6,)
+
+        return (float(fitness),)
+
+    except Exception as e:
+        print("Simulation failed during evaluation:", e)
+        return (-1e6,)
+
+    # experiment(robot=core, controller=ctrl, mode="simple") # run the robot
+
+    # xpos = tracker.history["xpos"][0]
+    # x0, y0, z0 = xpos[0]
+    # x1, y1, z1 = xpos[-1]
+    # displacement = np.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 + (z1 - z0) ** 2) # check for movement
+
+    # if displacement < 0.05:
+    #     # Punish completely still robots
+    #     return (-1e5,)
+
+    # fitness = fitness_function(tracker.history["xpos"][0])
+    # print(fitness)
+    # return (fitness,)
 
 def sanitize_individual(ind):
     body_genes_len = 192  # your body genes
@@ -396,8 +419,8 @@ def setup_deap():
 
     # Operators
     toolbox.register("mate", tools.cxBlend, alpha = 0.5)
-    toolbox.register("mutate", tools.mutPolynomialBounded, eta = 5, low=[0]*192 + [-5]*(num_params-192),
-        up=[1]*192 + [5]*(num_params-192), indpb = 0.3)
+    toolbox.register("mutate", tools.mutPolynomialBounded, eta = 13, low=[0]*192 + [-5]*(num_params-192),
+        up=[1]*192 + [5]*(num_params-192), indpb = 0.25)
     toolbox.register("select", tools.selTournament, tournsize=5)
     toolbox.register("evaluate", partial(evaluate_fn))
 
