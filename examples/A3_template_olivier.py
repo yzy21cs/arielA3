@@ -410,7 +410,7 @@ def setup_deap():
     # Initialize body genes in [0,1] and controller genes in [-5,5]
     def init_individual():
         body_genes = [RNG.random() for _ in range(192)]
-        ctrl_genes = [RNG.uniform(-5, 5) for _ in range(num_params - 192)]
+        ctrl_genes = [RNG.uniform(-10, 10) for _ in range(num_params - 192)]
         return creator.Individual(body_genes + ctrl_genes)
     
     #toolbox.register("individual", tools.initRepeat, creator.Individual, toolbox.attr_param, n=num_params)
@@ -419,14 +419,14 @@ def setup_deap():
 
     # Operators
     toolbox.register("mate", tools.cxBlend, alpha = 0.5)
-    toolbox.register("mutate", tools.mutPolynomialBounded, eta = 13, low=[0]*192 + [-5]*(num_params-192),
-        up=[1]*192 + [5]*(num_params-192), indpb = 0.25)
+    toolbox.register("mutate", tools.mutPolynomialBounded, eta = 5, low=[0]*192 + [-5]*(num_params-192),
+        up=[1]*192 + [5]*(num_params-192), indpb = 0.40)
     toolbox.register("select", tools.selTournament, tournsize=5)
     toolbox.register("evaluate", partial(evaluate_fn))
 
     return toolbox
 
-def run_evo(pop_size = 20, ngen = 10):
+# def run_evo(pop_size = 20, ngen = 10):
     toolbox = setup_deap()
     population = toolbox.population(n=pop_size)
 
@@ -474,6 +474,85 @@ def run_evo(pop_size = 20, ngen = 10):
 
 
     return copy.deepcopy(tools.selBest(population, 1)[0])
+
+def run_evo(pop_size=20, ngen=10, stagnation_limit=5, mutation_boost=0.5, injection_ratio=0.2):
+    toolbox = setup_deap()
+    population = toolbox.population(n=pop_size)
+
+    # Evaluate initial population
+    for ind in population:
+        ind.fitness.values = toolbox.evaluate(ind)
+
+    best_fitness_history = []
+    stagnation_counter = 0
+
+    for gen in range(ngen):
+        print(f"Generation {gen}:")
+        print(INPUT_MAX, OUTPUT_MAX)
+
+        # Selection
+        parents = toolbox.select(population, len(population))
+        parents = list(map(toolbox.clone, parents))
+
+        # Crossover
+        offspring = []
+        for c1, c2 in zip(parents[::2], parents[1::2]):
+            if RNG.random() < 0.7:
+                toolbox.mate(c1, c2)
+                del c1.fitness.values, c2.fitness.values
+            offspring.extend([c1, c2])
+
+        # Adaptive mutation
+        for mut in offspring:
+            # base mutation probability
+            mut_prob = 0.3
+            # increase mutation during stagnation
+            if stagnation_counter > 0:
+                mut_prob += mutation_boost * (stagnation_counter / stagnation_limit)
+            if RNG.random() < mut_prob:
+                toolbox.mutate(mut)
+                sanitize_individual(mut)
+                del mut.fitness.values
+
+        # Evaluate invalid individuals
+        invalid = [ind for ind in offspring if not ind.fitness.valid]
+        for ind in invalid:
+            ind.fitness.values = toolbox.evaluate(ind)
+
+        # Combine and select next generation
+        combined = population + offspring
+        population[:] = toolbox.select(combined, len(population))
+
+        # Track best
+        best = tools.selBest(population, 1)[0]
+        best_fitness_history.append(best.fitness.values[0])
+        print("Best fitness:", best.fitness.values[0])
+
+        # Detect stagnation
+        if len(best_fitness_history) > 1 and best.fitness.values[0] <= max(best_fitness_history[:-1]):
+            stagnation_counter += 1
+        else:
+            stagnation_counter = 0
+
+        # Inject new individuals if stagnating
+        if stagnation_counter >= stagnation_limit:
+            print(f"Stagnation detected at generation {gen}. Injecting {int(pop_size * injection_ratio)} new individuals.")
+            for _ in range(int(pop_size * injection_ratio)):
+                new_ind = toolbox.individual()
+                new_ind.fitness.values = toolbox.evaluate(new_ind)
+                population.append(new_ind)
+            stagnation_counter = 0  # reset counter
+
+        # Optional: selectively mutate worst individuals
+        worst_inds = tools.selWorst(population, max(1, pop_size // 5))
+        for w in worst_inds:
+            toolbox.mutate(w)
+            sanitize_individual(w)
+            w.fitness.values = toolbox.evaluate(w)
+
+    # Return a safe copy of the best individual
+    return copy.deepcopy(tools.selBest(population, 1)[0])
+
 
 def rebuild_robot_from_genotype(best):
     body_genes = np.array(best[:192], dtype=np.float32)
